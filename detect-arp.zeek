@@ -22,27 +22,35 @@ event arp_reply(mac_src: string, mac_dst: string, SPA: addr, SHA: string, TPA: a
     if ( SPA == 0.0.0.0 )
         return;
 
-    # Detection 1: Same MAC claiming two different IPs (Matches Frame 1 & 2 in your pcap)
+    local is_spoof = F;
+
+    # Detection 1: Same MAC claiming multiple IPs (1 alert per rogue MAC)
     if ( SHA in mac_to_ip && mac_to_ip[SHA] != SPA ) {
+        is_spoof = T;
         NOTICE([
             $note=Duplicate_MAC_Across_IPs,
             $msg=fmt("ARP Spoof Detected: MAC %s claimed %s after previously claiming %s", SHA, SPA, mac_to_ip[SHA]),
             $src=SPA,
-            $identifier=cat(SHA, SPA)
+            $identifier=SHA
         ]);
     }
 
-    # Detection 2: Existing IP suddenly changing its MAC address
+    # Detection 2: Existing IP changing its MAC (1 alert per hijacked IP)
     if ( SPA in ip_to_mac && ip_to_mac[SPA] != SHA ) {
+        is_spoof = T;
         NOTICE([
             $note=IP_MAC_Binding_Changed,
             $msg=fmt("ARP Spoof Detected: IP %s changed MAC from %s to %s", SPA, ip_to_mac[SPA], SHA),
             $src=SPA,
-            $identifier=cat(SPA, SHA)
+            $identifier=cat(SPA)
         ]);
     }
 
-    # Update state tables
-    ip_to_mac[SPA] = SHA;
-    mac_to_ip[SHA] = SPA;
+    # Only learn initial trusted mappings; do not overwrite state with spoofed replies
+    if ( ! is_spoof ) {
+        if ( SPA !in ip_to_mac )
+            ip_to_mac[SPA] = SHA;
+        if ( SHA !in mac_to_ip )
+            mac_to_ip[SHA] = SPA;
+    }
 }
