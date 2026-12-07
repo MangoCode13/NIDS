@@ -1,0 +1,155 @@
+name: nids-wire
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.19.0
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      xpack.ml.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    volumes:
+      - elastic:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=2s' | grep -q 'timed_out\":false'"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.19.0
+    environment:
+      ELASTICSEARCH_HOSTS: '["http://elasticsearch:9200"]'
+      TELEMETRY_ENABLED: "false"
+    ports:
+      - "127.0.0.1:${KIBANA_PORT:-15605}:5601"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:5601/api/status > /dev/null"]
+      interval: 10s
+      timeout: 8s
+      retries: 60
+  lab:
+    build: .
+    working_dir: /app
+    environment:
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - logs:/logs
+      - capture:/capture:ro
+    depends_on:
+      kibana:
+        condition: service_healthy
+    command: ["python3", "/app/collector.py"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/nids-ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+  station-a:
+    &station
+    build:
+      context: .
+      dockerfile: Device.Dockerfile
+    command: ["station-a"]
+    networks:
+      ot:
+        ipv4_address: 172.30.75.10
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',502),1).close()"]
+      interval: 5s
+      timeout: 2s
+      retries: 20
+  station-b:
+    <<: *station
+    command: ["station-b"]
+    cap_add: [NET_ADMIN]
+    networks:
+      ot:
+        ipv4_address: 172.30.75.11
+  hmi:
+    build:
+      context: .
+      dockerfile: Device.Dockerfile
+    command: ["hmi"]
+    networks:
+      ot:
+        ipv4_address: 172.30.75.20
+    depends_on:
+      station-a: {condition: service_healthy}
+      station-b: {condition: service_healthy}
+  historian:
+    build:
+      context: .
+      dockerfile: Device.Dockerfile
+    command: ["historian"]
+    networks:
+      ot:
+        ipv4_address: 172.30.75.21
+    depends_on:
+      station-b: {condition: service_healthy}
+  validation-a:
+    build: {context: ., dockerfile: Device.Dockerfile}
+    network_mode: "service:station-a"
+    entrypoint: ["python", "-u", "/app/validation.py"]
+    depends_on:
+      station-a: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; from validation import receive,GREETING; s=socket.create_connection(('127.0.0.1',15020),2); assert receive(s,len(GREETING))==GREETING; s.shutdown(socket.SHUT_WR); assert receive(s,2)==bytes(2); s.close()"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+  sensor-a:
+    &sensor
+    image: zeek/zeek:7.0.8
+    network_mode: "service:station-a"
+    cap_add: [NET_RAW]
+    entrypoint: ["/bin/sh", "-ec"]
+    environment: {STATION: a}
+    volumes:
+      - capture:/capture
+      - ./heating.zeek:/rules/heating.zeek:ro
+      - ./arp-lab.zeek:/rules/arp-lab.zeek:ro
+      - ./detect-arp.zeek:/rules/detect-arp.zeek:ro
+    command:
+      - 'mkdir -p /capture/$$STATION; cd "$$(mktemp -d /capture/$$STATION/session-XXXXXXXX)"; exec zeek -C -i eth0 /rules/heating.zeek /rules/arp-lab.zeek'
+    depends_on:
+      station-a: {condition: service_healthy}
+  sensor-b:
+    <<: *sensor
+    network_mode: "service:station-b"
+    environment: {STATION: b}
+    depends_on:
+      station-b: {condition: service_healthy}
+  analyzer-a: &analyzer
+    build: {context: ., dockerfile: Monitor.Dockerfile}
+    network_mode: "service:station-a"
+    cap_add: [NET_RAW]
+    environment: {STATION: a}
+    volumes: [capture:/capture]
+    depends_on:
+      station-a: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/wire-trained"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+  analyzer-b:
+    <<: *analyzer
+    network_mode: "service:station-b"
+    environment: {STATION: b}
+    depends_on:
+      station-b: {condition: service_healthy}
+
+networks:
+  ot:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.75.0/24
+          aux_addresses: {station-b-alias: 172.30.75.12}
+volumes:
+  logs:
+  capture:
+  elastic:
